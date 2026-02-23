@@ -1,0 +1,30 @@
+{
+    "name": "default_target_profile",
+    "description": "Default target environment profile for runtime key derivation",
+    "key_derivation_markers": {
+        "use_cpuid": true,
+        "cpuid_leaves": [1, 7],
+        "use_filesystem_marker": true,
+        "filesystem_marker_path": "/etc/machine-id",
+        "use_mac_address": false,
+        "mac_interface": "eth0"
+    },
+    "obfuscation": {
+        "polymorph_intensity": 0.7,
+        "cff_enabled": true,
+        "cff_functions": [],
+        "opaque_predicate_density": 0.3,
+        "junk_insertion_ratio": 0.2
+    },
+    "anti_analysis": {
+        "anti_debug": true,
+        "anti_vm": true,
+        "timing_checks": true,
+        "response_mode": "divergent"
+    },
+    "data_protection": {
+        "encrypt_strings": true,
+        "encrypt_data": true,
+        "cipher": "AES-256-CBC"
+    }
+}
