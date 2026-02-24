@@ -110,11 +110,12 @@ class ElfParser:
         hdr = binary.elf_header
 
         # LIEF enums need conversion to raw integer values for our IR
-        hdr.ei_class = 2 if elf.header.identity_class == lief.ELF.ELF_CLASS.CLASS64 else 1
-        hdr.ei_data = 1 if elf.header.identity_data == lief.ELF.ELF_DATA.LSB else 2
+        # Updated for LIEF 0.14+ enum structure
+        hdr.ei_class = 2 if elf.header.identity_class == lief.ELF.Header.CLASS.ELF64 else 1
+        hdr.ei_data = 1 if elf.header.identity_data == lief.ELF.Header.ELF_DATA.LSB else 2
 
         # Handle potential enum wrapping in LIEF
-        hdr.ei_osabi = elf.header.identity_os_abi.value if hasattr(elf.header.identity_os_abi, 'value') else 0
+        hdr.ei_osabi = elf.header.identity_os_abi.value if hasattr(elf.header.identity_os_abi, 'value') else int(elf.header.identity_os_abi)
         hdr.e_type = elf.header.file_type.value if hasattr(elf.header.file_type, 'value') else int(elf.header.file_type)
         hdr.e_machine = elf.header.machine_type.value if hasattr(elf.header.machine_type, 'value') else int(elf.header.machine_type)
 
@@ -192,8 +193,9 @@ class ElfParser:
         sym_table = binary.symbols
 
         # Static symbols (Debug/Linker symbols - stripped in production binaries)
+        # LIEF 0.14+ API change: static_symbols -> symtab_symbols
         if self._lief_binary.has_section('.symtab'):
-            for sym in self._lief_binary.static_symbols:
+            for sym in self._lief_binary.symtab_symbols:
                 entry = self._convert_symbol(sym)
                 sym_table.static_symbols.append(entry)
 

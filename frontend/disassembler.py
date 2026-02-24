@@ -90,15 +90,42 @@ class FunctionRecovery:
         recovered = 0
         skipped = 0
 
-        for start_addr, end_addr, func_name in boundaries:
+        # Pre-process boundaries to fix 0-sized symbols
+        # Many symbols (like _start, _init) might have size 0 in symtab.
+        # We infer size by looking at the next function start.
+        adjusted_boundaries = []
+        for i in range(len(boundaries)):
+            start, end, name = boundaries[i]
+
+            # If size is 0, extend to next symbol or text end
+            if end <= start:
+                if i + 1 < len(boundaries):
+                    next_start = boundaries[i+1][0]
+                    # Ensure next symbol is within .text and after current
+                    if next_start > start and next_start <= text_end:
+                        end = next_start
+                    else:
+                        end = text_end # Fallback: consume rest of text? Risky.
+                else:
+                    end = text_end
+
+            adjusted_boundaries.append((start, end, name))
+
+        for start_addr, end_addr, func_name in adjusted_boundaries:
             # Boundary Sanity Check
-            if start_addr < text_base or end_addr > text_end:
+            # Allow functions that start exactly at text_end? No.
+            if start_addr < text_base or start_addr >= text_end:
                 logger.debug(f"  Skipping {func_name} @ 0x{start_addr:x} - outside .text")
                 skipped += 1
                 continue
 
+            # Clamp end address to text section end
+            if end_addr > text_end:
+                end_addr = text_end
+
             func_size = end_addr - start_addr
             if func_size <= 0:
+                logger.debug(f"  Skipping {func_name} @ 0x{start_addr:x} - size <= 0")
                 skipped += 1
                 continue
 

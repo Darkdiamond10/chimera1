@@ -81,6 +81,9 @@ class ReferencePatcher:
         # 5. Patch Initialization Arrays (.init_array/.fini_array)
         self._patch_init_fini_arrays(binary, addr_map)
 
+        # 6. Patch Dynamic Section (DT_* pointers)
+        self._patch_dynamic_section(binary, addr_map)
+
         # Logging
         binary.add_log('reference_patching', 'patch',
                       f"Patched {sum(self._stats.values())} references",
@@ -370,6 +373,65 @@ class ReferencePatcher:
 
             section.new_content = bytes(content)
             section.new_size = len(content)
+
+    def _patch_dynamic_section(self, binary: ChimeraBinary,
+                               addr_map: Dict[int, int]) -> None:
+        """
+        Patch the .dynamic section.
+
+        Updates DT_* entries that point to addresses (INIT, FINI, SYMTAB, etc.)
+        to reflect the new layout.
+        """
+        dynamic_section = binary.get_section('.dynamic')
+        if not dynamic_section:
+            return
+
+        content = bytearray(dynamic_section.effective_content)
+        # Each entry is 16 bytes: 8 bytes tag (d_tag), 8 bytes val/ptr (d_un)
+        num_entries = len(content) // 16
+
+        # Tags that contain addresses needing relocation
+        # Values from elf.h
+        ADDRESS_TAGS = {
+            3,  # DT_PLTGOT
+            4,  # DT_HASH
+            5,  # DT_STRTAB
+            6,  # DT_SYMTAB
+            7,  # DT_RELA
+            12, # DT_INIT
+            13, # DT_FINI
+            17, # DT_REL
+            23, # DT_JMPREL
+            25, # DT_INIT_ARRAY
+            26, # DT_FINI_ARRAY
+            32, # DT_PREINIT_ARRAY
+            0x6ffffef5, # DT_GNU_HASH
+            0x6ffffff0, # DT_VERSYM
+            0x6ffffffc, # DT_VERDEF
+            0x6ffffffe, # DT_VERNEED
+        }
+
+        count = 0
+        for i in range(num_entries):
+            offset = i * 16
+            tag = struct.unpack_from('<Q', content, offset)[0]
+            val = struct.unpack_from('<Q', content, offset + 8)[0]
+
+            if tag in ADDRESS_TAGS:
+                if val in addr_map:
+                    new_addr = addr_map[val]
+                    struct.pack_into('<Q', content, offset + 8, new_addr)
+                    count += 1
+                else:
+                    # Some tags might point to external symbols or unmapped regions?
+                    # Or relative values? No, these are usually absolute VMAs.
+                    # Debug log if we miss a mapping for a critical tag
+                    if tag in (12, 13, 25, 26): # Init/Fini are critical
+                        logger.warning(f"  DT tag {tag} value 0x{val:x} not in address map")
+
+        dynamic_section.new_content = bytes(content)
+        self._stats['dynamic_entries_patched'] = count
+        logger.info(f"  Patched {count} .dynamic entries")
 
     def get_stats(self) -> dict:
         return self._stats.copy()

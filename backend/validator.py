@@ -272,7 +272,7 @@ class BinaryValidator:
                         self._errors.append(ValidationError(
                             'error', 'file', 'LIEF failed to parse output binary (structure invalid)'))
                     else:
-                        loadable = [s for s in parsed.segments if s.type == lief.ELF.SEGMENT_TYPES.LOAD]
+                        loadable = [s for s in parsed.segments if s.type == lief.ELF.Segment.TYPE.LOAD]
                         if not loadable:
                             self._errors.append(ValidationError(
                                 'error', 'file', 'No PT_LOAD segments found via LIEF'))

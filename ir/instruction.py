@@ -121,6 +121,11 @@ class Register(Enum):
     UNKNOWN = "unknown"
 
 
+# Map Capstone register IDs to our Register enum
+# Populated at runtime by disassembler module
+CAPSTONE_REG_MAP: dict = {}
+
+
 # Mapping hierarchy for register aliasing (e.g., AL is part of RAX)
 REGISTER_ALIASES: Dict[Register, Set[Register]] = {
     Register.RAX: {Register.EAX, Register.AX, Register.AL, Register.AH},

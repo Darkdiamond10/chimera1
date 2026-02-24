@@ -236,6 +236,6 @@ class SymbolTable:
         """
         boundaries = []
         for addr, sym in self._functions.items():
-            if sym.size > 0:
-                boundaries.append((addr, addr + sym.size, sym.name))
+            # Include size 0 symbols so the disassembler can infer size later
+            boundaries.append((addr, addr + sym.size, sym.name))
         return sorted(boundaries, key=lambda x: x[0])

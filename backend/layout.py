@@ -113,8 +113,13 @@ class LayoutEngine:
                 func.compute_new_size()
                 total_text_size += func.new_size or func.original_size
 
+            # Add padding to accommodate potential instruction growth during patching
+            # (e.g., if re-encoding jumps/calls results in larger instructions)
+            padding = int(total_text_size * 0.1) + 64 # 10% + 64 bytes slack
+            total_text_size += padding
+
             text_section.new_size = total_text_size
-            logger.info(f"  .text resized: {text_section.size} -> {total_text_size} bytes")
+            logger.info(f"  .text resized: {text_section.size} -> {total_text_size} bytes (incl. padding)")
 
         # --- Handle .chimera_vault Section ---
         # This section is created by the DataProtector pass
@@ -185,7 +190,8 @@ class LayoutEngine:
         current_offset and current_vaddr pointers.
         """
         # Estimate program header count (PT_LOAD x3 + DYNAMIC + NOTE + STACK)
-        num_phdrs = 6
+        # Increased to 12 to avoid overlap if segmentation creates more entries than expected.
+        num_phdrs = 12
 
         # Start offset: ELF Header + Program Header Table
         # We align to 16 bytes for general hygiene
