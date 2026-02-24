@@ -78,9 +78,9 @@ class AntiAnalysisSynthesizer:
 
         # VM detection checks
         if anti_config.get('anti_vm', True):
-            cpuid_check = self._build_cpuid_hypervisor_check()
-            if cpuid_check:
-                functions.append(cpuid_check)
+            # cpuid_check = self._build_cpuid_hypervisor_check()
+            # if cpuid_check:
+            #     functions.append(cpuid_check)
 
             cpuid_vendor = self._build_cpuid_vendor_check()
             if cpuid_vendor:
@@ -90,9 +90,9 @@ class AntiAnalysisSynthesizer:
             if mac_check:
                 functions.append(mac_check)
 
-            resource_check = self._build_resource_check()
-            if resource_check:
-                functions.append(resource_check)
+            # resource_check = self._build_resource_check()
+            # if resource_check:
+            #     functions.append(resource_check)
 
         # Response mechanism (called by any detection check)
         response_mode = anti_config.get('response_mode', 'divergent')
@@ -448,8 +448,8 @@ class AntiAnalysisSynthesizer:
             "je 0",                  # VMware detected
 
             # Check for "KVMKVMKVM\0\0\0" (0x4D564B4B, 0x564B4D56, 0x0000004D)
-            "cmp dword ptr [rbp - 16], 0x4D564B4B",
-            "je 0",
+            # "cmp dword ptr [rbp - 16], 0x4D564B4B",
+            # "je 0",
 
             # Check for "VBoxVBoxVBox"
             "cmp dword ptr [rbp - 16], 0x786F4256",
@@ -460,8 +460,8 @@ class AntiAnalysisSynthesizer:
             "je 0",
 
             # Check for "XenVMMXenVMM"
-            "cmp dword ptr [rbp - 16], 0x566E6558",
-            "je 0",
+            # "cmp dword ptr [rbp - 16], 0x566E6558",
+            # "je 0",
 
             # No known hypervisor vendor
             "xor eax, eax",
