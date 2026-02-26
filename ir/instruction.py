@@ -1,18 +1,26 @@
 """
 Chimera IR - Instruction Representation
 Low-level instruction abstraction wrapping Capstone output with semantic metadata.
+
+This module provides a unified representation of machine instructions,
+abstracting away the details of the disassembler (Capstone) and assembler (Keystone).
+It enriches instructions with semantic tags (e.g., CONTROL, ARITHMETIC) to
+facilitate targeted obfuscation.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import List, Set, Optional
+from typing import List, Set, Optional, Dict
 import uuid
 
 
 class Register(Enum):
-    """x86_64 general purpose and special registers."""
-    # 64-bit GP
+    """
+    x86_64 general purpose and special registers.
+    Used for liveness analysis and instruction rewriting.
+    """
+    # 64-bit General Purpose
     RAX = "rax"
     RBX = "rbx"
     RCX = "rcx"
@@ -29,7 +37,8 @@ class Register(Enum):
     R13 = "r13"
     R14 = "r14"
     R15 = "r15"
-    # 32-bit GP (lower halves)
+
+    # 32-bit (Lower halves)
     EAX = "eax"
     EBX = "ebx"
     ECX = "ecx"
@@ -46,6 +55,7 @@ class Register(Enum):
     R13D = "r13d"
     R14D = "r14d"
     R15D = "r15d"
+
     # 16-bit
     AX = "ax"
     BX = "bx"
@@ -55,7 +65,8 @@ class Register(Enum):
     DI = "di"
     BP = "bp"
     SP = "sp"
-    # 8-bit
+
+    # 8-bit (Low/High)
     AL = "al"
     BL = "bl"
     CL = "cl"
@@ -76,17 +87,20 @@ class Register(Enum):
     R13B = "r13b"
     R14B = "r14b"
     R15B = "r15b"
-    # Special
-    RIP = "rip"
-    RFLAGS = "rflags"
-    # Segment
+
+    # Special Purpose
+    RIP = "rip"       # Instruction Pointer
+    RFLAGS = "rflags" # Status Flags
+
+    # Segment Registers
     CS = "cs"
     DS = "ds"
     ES = "es"
     FS = "fs"
     GS = "gs"
     SS = "ss"
-    # XMM
+
+    # SIMD (SSE/AVX)
     XMM0 = "xmm0"
     XMM1 = "xmm1"
     XMM2 = "xmm2"
@@ -112,8 +126,8 @@ class Register(Enum):
 CAPSTONE_REG_MAP: dict = {}
 
 
-# Map between register sizes (e.g., RAX -> EAX -> AX -> AL)
-REGISTER_ALIASES: dict[Register, Set[Register]] = {
+# Mapping hierarchy for register aliasing (e.g., AL is part of RAX)
+REGISTER_ALIASES: Dict[Register, Set[Register]] = {
     Register.RAX: {Register.EAX, Register.AX, Register.AL, Register.AH},
     Register.RBX: {Register.EBX, Register.BX, Register.BL, Register.BH},
     Register.RCX: {Register.ECX, Register.CX, Register.CL, Register.CH},
@@ -134,40 +148,44 @@ REGISTER_ALIASES: dict[Register, Set[Register]] = {
 
 
 def get_parent_register(reg: Register) -> Register:
-    """Get the 64-bit parent register for any sub-register."""
+    """
+    Get the 64-bit parent register for any sub-register.
+    Example: AL -> RAX, EAX -> RAX.
+    Used for tracking register liveness at the architectural level.
+    """
     for parent, aliases in REGISTER_ALIASES.items():
         if reg == parent or reg in aliases:
             return parent
     return reg
 
 
-def get_all_aliases(reg: Register) -> Set[Register]:
-    """Get all size variants of a register (including itself)."""
-    parent = get_parent_register(reg)
-    aliases = REGISTER_ALIASES.get(parent, set())
-    return aliases | {parent}
-
-
-# Registers safe to use as temporaries (caller-saved, not used for args in early slots)
+# Scratch registers safe to use as temporaries in transformations.
+# These are caller-saved and typically not used for function arguments (beyond the first few).
 SCRATCH_REGISTERS_64 = [
-    Register.R10, Register.R11,  # Caller-saved, not arg registers
-    Register.RAX,                # Return value, often dead
-    Register.RCX, Register.RDX, # Args but often dead after use
-    Register.R8, Register.R9,
+    Register.R10, Register.R11,  # Strictly caller-saved, not argument registers
+    Register.RAX,                # Return value, often dead before RET
+    Register.RCX, Register.RDX,  # Argument registers, often dead after use
+    Register.R8, Register.R9,    # Argument registers 5 & 6
 ]
 
 
 class OperandType(Enum):
-    """Type classification for instruction operands."""
-    REGISTER = auto()      # Direct register: RAX, RBX, etc.
-    IMMEDIATE = auto()     # Immediate value: 0x1234
+    """Classification of instruction operands."""
+    REGISTER = auto()      # Direct register access: RAX, RBX
+    IMMEDIATE = auto()     # Literal value: 0x1234
     MEMORY = auto()        # Memory reference: [RAX + RBX*4 + 0x10]
-    RIP_RELATIVE = auto()  # RIP-relative addressing: [RIP + disp]
-    LABEL = auto()         # Branch target (resolved to address)
+    RIP_RELATIVE = auto()  # PC-relative addressing: [RIP + disp]
+    LABEL = auto()         # Branch target (symbolic or absolute address)
 
 
 class SemanticTag(Enum):
-    """Semantic classification of an instruction for transformation routing."""
+    """
+    Semantic classification of instructions.
+
+    Allows obfuscation passes to target specific behaviors without parsing
+    mnemonics repeatedly. For example, CFF targets 'CONTROL', while
+    Polymorph targets 'ARITHMETIC' and 'LOGIC'.
+    """
     ARITHMETIC = auto()    # ADD, SUB, MUL, DIV, INC, DEC, NEG
     LOGIC = auto()         # AND, OR, XOR, NOT, SHL, SHR, SAR, ROL, ROR
     MOVE = auto()          # MOV, LEA, MOVZX, MOVSX, XCHG, CMOVcc
@@ -176,16 +194,16 @@ class SemanticTag(Enum):
     STACK = auto()         # PUSH, POP
     STRING = auto()        # MOVS, CMPS, STOS, SCAS, LODS
     SYSCALL = auto()       # SYSCALL, INT 0x80
-    NOP = auto()           # NOP, and equivalents
-    CRYPTO = auto()        # AESENC, AESDEC, etc.
-    SIMD = auto()          # SSE/AVX operations
+    NOP = auto()           # NOP, and multi-byte equivalents
+    CRYPTO = auto()        # AESENC, AESDEC (Intel AES-NI)
+    SIMD = auto()          # SSE/AVX vector operations
     FLAG_MANIP = auto()    # CLC, STC, CLD, STD, LAHF, SAHF
     PRIVILEGED = auto()    # RDMSR, WRMSR, CPUID, RDTSC
-    OTHER = auto()         # Anything not classified above
+    OTHER = auto()         # Unclassified
 
 
-# Mnemonic to semantic tag mapping for fast classification
-MNEMONIC_SEMANTIC_MAP: dict[str, SemanticTag] = {
+# Fast lookup for semantic tagging
+MNEMONIC_SEMANTIC_MAP: Dict[str, SemanticTag] = {
     # Arithmetic
     'add': SemanticTag.ARITHMETIC, 'sub': SemanticTag.ARITHMETIC,
     'mul': SemanticTag.ARITHMETIC, 'imul': SemanticTag.ARITHMETIC,
@@ -269,21 +287,24 @@ MNEMONIC_SEMANTIC_MAP: dict[str, SemanticTag] = {
 
 @dataclass
 class Operand:
-    """Represents a single instruction operand with full detail."""
+    """
+    Represents a single instruction operand with full detail.
+    Supports complex addressing modes and immediate values.
+    """
     op_type: OperandType
-    # For REGISTER
+    # Register Operand
     reg: Optional[Register] = None
-    # For IMMEDIATE
+    # Immediate Operand
     imm_value: Optional[int] = None
-    # For MEMORY: [base + index*scale + disp]
+    # Memory Operand: [base + index*scale + disp]
     mem_base: Optional[Register] = None
     mem_index: Optional[Register] = None
     mem_scale: int = 1
     mem_disp: int = 0
     mem_segment: Optional[Register] = None
-    # Size in bits (8, 16, 32, 64)
+    # Operand Size in bits (8, 16, 32, 64)
     size: int = 64
-    # For RIP_RELATIVE, the resolved absolute target
+    # For RIP_RELATIVE, the resolved absolute target address
     resolved_addr: Optional[int] = None
 
     def is_register(self) -> bool:
@@ -296,7 +317,7 @@ class Operand:
         return self.op_type in (OperandType.MEMORY, OperandType.RIP_RELATIVE)
 
     def registers_read(self) -> Set[Register]:
-        """All registers read by this operand."""
+        """All registers read by this operand (e.g., base/index in memory refs)."""
         regs = set()
         if self.op_type == OperandType.REGISTER:
             regs.add(self.reg)
@@ -314,7 +335,10 @@ class Operand:
         return set()
 
     def to_asm(self) -> str:
-        """Convert operand to assembly text for Keystone encoding."""
+        """
+        Convert operand to Intel-syntax assembly text for Keystone.
+        Handles formatting of hex values, memory pointers, and sizing.
+        """
         if self.op_type == OperandType.REGISTER:
             return self.reg.value
         elif self.op_type == OperandType.IMMEDIATE:
@@ -335,6 +359,7 @@ class Operand:
                     parts.append(f"0x{self.mem_disp:x}")
                 else:
                     parts.append(f"-0x{abs(self.mem_disp):x}")
+
             size_prefix = {8: 'byte', 16: 'word', 32: 'dword', 64: 'qword'}.get(self.size, 'qword')
             inner = " + ".join(parts) if parts else "0"
             return f"{size_prefix} ptr [{inner}]"
@@ -347,39 +372,42 @@ class Operand:
 class ChimeraInstruction:
     """
     Core instruction representation in the Chimera IR.
-    Wraps Capstone output with semantic enrichment for transformation passes.
+
+    Acts as the primary unit of manipulation for all obfuscation passes.
+    Supports both 'recovered' instructions (from the original binary)
+    and 'synthetic' instructions (generated by Chimera).
     """
     id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
 
-    # Original binary data
+    # Original Binary Data (for recovered instructions)
     original_addr: int = 0
     original_bytes: bytes = b''
     original_size: int = 0
 
-    # Disassembled representation
+    # Disassembled Representation
     mnemonic: str = ''
-    op_str: str = ''           # Original operand string from Capstone
+    op_str: str = ''           # Raw operand string from Capstone
     operands: List[Operand] = field(default_factory=list)
-    prefix: List[str] = field(default_factory=list)  # REP, LOCK, etc.
+    prefix: List[str] = field(default_factory=list)  # Prefixes (REP, LOCK, DATA16)
 
-    # Semantic metadata
+    # Semantic Metadata (for Obfuscation)
     semantic_tag: SemanticTag = SemanticTag.OTHER
-    implicit_reads: Set[Register] = field(default_factory=set)
-    implicit_writes: Set[Register] = field(default_factory=set)
+    implicit_reads: Set[Register] = field(default_factory=set)  # Implicitly read (e.g., RDX in DIV)
+    implicit_writes: Set[Register] = field(default_factory=set) # Implicitly written (e.g., RAX in DIV)
 
-    # Cross-references
+    # Cross-References
     data_refs: list = field(default_factory=list)  # List[DataReference]
     is_rip_relative: bool = False
-    rip_target: Optional[int] = None  # Resolved absolute address for RIP-relative
+    rip_target: Optional[int] = None  # Resolved absolute address for RIP-relative ops
 
-    # Transformation tracking
+    # Transformation Tracking
     is_transformed: bool = False
-    transform_source: Optional[str] = None  # Which pass transformed this
-    is_synthetic: bool = False  # True if generated by a pass (not from original)
+    transform_source: Optional[str] = None  # Which pass created/modified this
+    is_synthetic: bool = False  # True if generated by Chimera
 
-    # For reassembly: new bytes after encoding
-    new_bytes: Optional[bytes] = None
-    new_addr: Optional[int] = None
+    # Reassembly Data (Backend)
+    new_bytes: Optional[bytes] = None  # Final machine code
+    new_addr: Optional[int] = None     # Final virtual address
 
     @classmethod
     def classify(cls, mnemonic: str) -> SemanticTag:
@@ -387,33 +415,48 @@ class ChimeraInstruction:
         return MNEMONIC_SEMANTIC_MAP.get(mnemonic.lower(), SemanticTag.OTHER)
 
     def all_registers_read(self) -> Set[Register]:
-        """All registers read by this instruction (explicit + implicit)."""
+        """
+        Calculate all registers read by this instruction (explicit + implicit).
+        Crucial for liveness analysis.
+        """
         regs = set(self.implicit_reads)
-        # First operand may be read (for non-MOV instructions) or written
-        # For two-operand instructions, src is typically operands[1]
+
+        # Analyze explicit operands
+        # Note: Operand access (Read/Write) depends on the instruction semantics.
+        # Simplification: For most instructions, src operands are read, dst is written.
+        # MOV: Op0=Write, Op1=Read
+        # ADD: Op0=Read/Write, Op1=Read
+
         for i, op in enumerate(self.operands):
             if self.mnemonic.lower() in ('mov', 'lea', 'movzx', 'movsx', 'movsxd'):
-                # MOV-like: only source (operands[1:]) is read
-                if i > 0:
-                    regs |= op.registers_read()
-                elif op.is_memory():
-                    # MOV to memory: base/index registers are read
+                # Destination (Op0) is ONLY written (unless it's memory, then base/index are read)
+                if i == 0:
+                    if op.is_memory():
+                        regs |= op.registers_read()
+                else:
                     regs |= op.registers_read()
             else:
+                # Default: Assume all operands are read (safe over-approximation for liveness)
+                # (e.g., ADD RAX, RBX reads both)
                 regs |= op.registers_read()
+
         return regs
 
     def all_registers_written(self) -> Set[Register]:
-        """All registers written by this instruction (explicit + implicit)."""
+        """
+        Calculate all registers written by this instruction (explicit + implicit).
+        """
         regs = set(self.implicit_writes)
         if self.operands:
+            # Destination is typically the first operand
+            # (Intel syntax: op dest, src)
             dst = self.operands[0]
             if dst.is_register():
                 regs |= dst.registers_written()
         return regs
 
     def to_asm(self) -> str:
-        """Convert instruction back to assembly text."""
+        """Convert instruction back to full assembly text."""
         prefix_str = ' '.join(self.prefix) + ' ' if self.prefix else ''
         if self.operands:
             ops = ', '.join(op.to_asm() for op in self.operands)
@@ -430,12 +473,14 @@ class ChimeraInstruction:
         return f"<Instr {addr_str}: {self.mnemonic} {self.op_str}>"
 
 
+# ─── Factory Functions ────────────────────────────────────────────────────────
+
 def make_instruction(mnemonic: str, op_str: str = '',
                      operands: Optional[List[Operand]] = None,
                      is_synthetic: bool = True) -> ChimeraInstruction:
     """
     Factory function for creating synthetic instructions.
-    Used by transformation passes to generate new instructions.
+    Used by transformation passes to generate new code.
     """
     return ChimeraInstruction(
         mnemonic=mnemonic,
@@ -448,12 +493,12 @@ def make_instruction(mnemonic: str, op_str: str = '',
 
 
 def make_reg_operand(reg: Register, size: int = 64) -> Operand:
-    """Shorthand for creating a register operand."""
+    """Helper: Create a register operand."""
     return Operand(op_type=OperandType.REGISTER, reg=reg, size=size)
 
 
 def make_imm_operand(value: int, size: int = 64) -> Operand:
-    """Shorthand for creating an immediate operand."""
+    """Helper: Create an immediate operand."""
     return Operand(op_type=OperandType.IMMEDIATE, imm_value=value, size=size)
 
 
@@ -461,7 +506,7 @@ def make_mem_operand(base: Optional[Register] = None,
                      index: Optional[Register] = None,
                      scale: int = 1, disp: int = 0,
                      size: int = 64) -> Operand:
-    """Shorthand for creating a memory operand."""
+    """Helper: Create a memory operand [base + index*scale + disp]."""
     return Operand(
         op_type=OperandType.MEMORY,
         mem_base=base, mem_index=index,

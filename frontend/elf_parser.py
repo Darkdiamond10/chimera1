@@ -2,6 +2,18 @@
 Chimera Frontend - ELF Parser
 Uses LIEF to perform complete structural parsing of the input ELF binary
 and populate the Chimera IR.
+
+This module acts as the "loader" for the reconstitution engine. It reads the
+raw binary from disk and decomposes it into a structured intermediate representation
+that the rest of the pipeline can manipulate.
+
+Key Responsibilities:
+1. Parse ELF Header (Architecture, Entry Point).
+2. Extract Program Headers (Segments) for memory layout analysis.
+3. Extract Section Headers (Sections) for logical content analysis.
+4. Parse Symbol Tables (.symtab, .dynsym) to identify functions.
+5. Parse Relocation Tables (.rela.*) to track address dependencies.
+6. Parse Dynamic Linking Info (GOT, PLT, Needed Libs).
 """
 
 from __future__ import annotations
@@ -22,7 +34,7 @@ from ir.data_ref import (
 logger = logging.getLogger('chimera.frontend.elf_parser')
 
 
-# LIEF segment type constants
+# LIEF Segment Type Constants (Mapping to Standard ELF Types)
 _SEG_TYPE_NAMES = {
     0: 'PT_NULL', 1: 'PT_LOAD', 2: 'PT_DYNAMIC', 3: 'PT_INTERP',
     4: 'PT_NOTE', 5: 'PT_SHLIB', 6: 'PT_PHDR', 7: 'PT_TLS',
@@ -30,7 +42,7 @@ _SEG_TYPE_NAMES = {
     0x6474e552: 'PT_GNU_RELRO', 0x6474e553: 'PT_GNU_PROPERTY',
 }
 
-# LIEF section type constants
+# LIEF Section Type Constants
 _SEC_TYPE_NAMES = {
     0: 'SHT_NULL', 1: 'SHT_PROGBITS', 2: 'SHT_SYMTAB', 3: 'SHT_STRTAB',
     4: 'SHT_RELA', 5: 'SHT_HASH', 6: 'SHT_DYNAMIC', 7: 'SHT_NOTE',
@@ -44,8 +56,9 @@ _SEC_TYPE_NAMES = {
 class ElfParser:
     """
     Parses an ELF binary using LIEF and populates the ChimeraBinary IR.
-    This is the first stage of the pipeline - everything downstream
-    depends on accurate parsing here.
+
+    This is the first stage of the pipeline. It relies on the robust parsing
+    capabilities of the LIEF library to handle the complexities of the ELF format.
     """
 
     def __init__(self):
@@ -63,10 +76,11 @@ class ElfParser:
 
         Raises:
             FileNotFoundError: If the input binary doesn't exist.
-            ValueError: If the file is not a valid ELF binary.
+            ValueError: If the file is not a valid ELF binary or parsing fails.
         """
         logger.info(f"Parsing ELF binary: {input_path}")
 
+        # LIEF does the heavy lifting of format parsing
         self._lief_binary = lief.parse(input_path)
         if self._lief_binary is None:
             raise ValueError(f"Failed to parse ELF binary: {input_path}")
@@ -74,13 +88,15 @@ class ElfParser:
         binary = ChimeraBinary(input_path=input_path)
         binary._lief_binary = self._lief_binary
 
-        # Parse all structural components
+        # Populate IR components
         self._parse_header(binary)
         self._parse_segments(binary)
         self._parse_sections(binary)
         self._parse_symbols(binary)
         self._parse_relocations(binary)
         self._parse_dynamic(binary)
+
+        # Initial scan for data (strings, etc.) to aid disassembly
         self._scan_data_references(binary)
 
         logger.info(f"Parsing complete: {binary.total_functions()} function symbols, "
@@ -89,15 +105,20 @@ class ElfParser:
         return binary
 
     def _parse_header(self, binary: ChimeraBinary) -> None:
-        """Extract ELF header fields."""
+        """Extract ELF header fields (Architecture, Entry Point, Type)."""
         elf = self._lief_binary
         hdr = binary.elf_header
 
-        hdr.ei_class = 2 if elf.header.identity_class == lief.ELF.ELF_CLASS.CLASS64 else 1
-        hdr.ei_data = 1 if elf.header.identity_data == lief.ELF.ELF_DATA.LSB else 2
-        hdr.ei_osabi = elf.header.identity_os_abi.value if hasattr(elf.header.identity_os_abi, 'value') else 0
+        # LIEF enums need conversion to raw integer values for our IR
+        # Updated for LIEF 0.14+ enum structure
+        hdr.ei_class = 2 if elf.header.identity_class == lief.ELF.Header.CLASS.ELF64 else 1
+        hdr.ei_data = 1 if elf.header.identity_data == lief.ELF.Header.ELF_DATA.LSB else 2
+
+        # Handle potential enum wrapping in LIEF
+        hdr.ei_osabi = elf.header.identity_os_abi.value if hasattr(elf.header.identity_os_abi, 'value') else int(elf.header.identity_os_abi)
         hdr.e_type = elf.header.file_type.value if hasattr(elf.header.file_type, 'value') else int(elf.header.file_type)
         hdr.e_machine = elf.header.machine_type.value if hasattr(elf.header.machine_type, 'value') else int(elf.header.machine_type)
+
         hdr.e_entry = elf.header.entrypoint
         hdr.e_flags = elf.header.processor_flag
         hdr.e_phentsize = elf.header.program_header_size
@@ -107,9 +128,10 @@ class ElfParser:
                     f"entry=0x{hdr.e_entry:x}")
 
     def _parse_segments(self, binary: ChimeraBinary) -> None:
-        """Extract all program header entries (segments)."""
+        """Extract Program Header entries (Segments)."""
         for seg in self._lief_binary.segments:
             seg_type_val = seg.type.value if hasattr(seg.type, 'value') else int(seg.type)
+
             chimera_seg = ChimeraSegment(
                 seg_type=seg_type_val,
                 seg_type_name=_SEG_TYPE_NAMES.get(seg_type_val, f'0x{seg_type_val:x}'),
@@ -122,7 +144,7 @@ class ElfParser:
                 alignment=seg.alignment,
             )
 
-            # Track which sections are in this segment
+            # Map sections to this segment
             for sec in seg.sections:
                 chimera_seg.section_names.append(sec.name)
 
@@ -131,7 +153,7 @@ class ElfParser:
         logger.info(f"  Parsed {len(binary.segments)} segments")
 
     def _parse_sections(self, binary: ChimeraBinary) -> None:
-        """Extract all section header entries with their content."""
+        """Extract Section Header entries and their content."""
         for sec in self._lief_binary.sections:
             sh_type_val = sec.type.value if hasattr(sec.type, 'value') else int(sec.type)
             flags_val = sec.flags.value if hasattr(sec.flags, 'value') else int(sec.flags) if hasattr(sec, 'flags') else 0
@@ -150,43 +172,49 @@ class ElfParser:
                 entsize=sec.entry_size,
             )
 
-            # Extract raw content (skip NOBITS sections like .bss)
+            # Extract raw content (optimization: skip SHT_NOBITS like .bss which are empty on disk)
             if sh_type_val != 8:  # SHT_NOBITS
                 try:
                     content = sec.content
                     chimera_sec.content = bytes(content)
                 except Exception:
                     chimera_sec.content = b''
+                    logger.warning(f"  Failed to read content for section {sec.name}")
 
             binary.sections[sec.name] = chimera_sec
 
         logger.info(f"  Parsed {len(binary.sections)} sections")
 
     def _parse_symbols(self, binary: ChimeraBinary) -> None:
-        """Extract static and dynamic symbol tables."""
+        """
+        Extract Static (.symtab) and Dynamic (.dynsym) symbols.
+        Crucial for identifying function boundaries and names.
+        """
         sym_table = binary.symbols
 
-        # Static symbols (.symtab)
+        # Static symbols (Debug/Linker symbols - stripped in production binaries)
+        # LIEF 0.14+ API change: static_symbols -> symtab_symbols
         if self._lief_binary.has_section('.symtab'):
-            for sym in self._lief_binary.static_symbols:
+            for sym in self._lief_binary.symtab_symbols:
                 entry = self._convert_symbol(sym)
                 sym_table.static_symbols.append(entry)
 
-        # Dynamic symbols (.dynsym)
+        # Dynamic symbols (Runtime linking symbols - always present in shared objs/PIE)
         for sym in self._lief_binary.dynamic_symbols:
             entry = self._convert_symbol(sym)
             sym_table.dynamic_symbols.append(entry)
 
-        # Build lookup indices
+        # Build lookup indices for fast access
         sym_table.build_indices()
 
         func_count = len(sym_table.get_functions())
         logger.info(f"  Parsed {len(sym_table.static_symbols)} static + "
                     f"{len(sym_table.dynamic_symbols)} dynamic symbols "
-                    f"({func_count} functions)")
+                    f"({func_count} functions identified)")
 
     def _convert_symbol(self, sym) -> SymbolEntry:
-        """Convert a LIEF symbol to our SymbolEntry."""
+        """Helper: Convert LIEF symbol object to Chimera SymbolEntry."""
+        # Type Conversion
         sym_type = 'NOTYPE'
         if hasattr(sym, 'type'):
             type_val = sym.type
@@ -196,6 +224,7 @@ class ElfParser:
                 type_map = {0: 'NOTYPE', 1: 'OBJECT', 2: 'FUNC', 3: 'SECTION', 4: 'FILE'}
                 sym_type = type_map.get(type_val.value, str(type_val.value))
 
+        # Binding Conversion
         bind = 'LOCAL'
         if hasattr(sym, 'binding'):
             bind_val = sym.binding
@@ -205,6 +234,7 @@ class ElfParser:
                 bind_map = {0: 'LOCAL', 1: 'GLOBAL', 2: 'WEAK'}
                 bind = bind_map.get(bind_val.value, str(bind_val.value))
 
+        # Visibility Conversion
         visibility = 'DEFAULT'
         if hasattr(sym, 'visibility'):
             vis_val = sym.visibility
@@ -230,17 +260,20 @@ class ElfParser:
         )
 
     def _parse_relocations(self, binary: ChimeraBinary) -> None:
-        """Extract all relocation entries."""
+        """
+        Extract relocation entries from .rela.dyn and .rela.plt.
+        These are needed to understand how the binary links to external libraries.
+        """
         count = 0
 
-        # Process .rela.dyn
+        # Dynamic Relocations (Global Data)
         if hasattr(self._lief_binary, 'dynamic_relocations'):
             for rel in self._lief_binary.dynamic_relocations:
                 entry = self._convert_relocation(rel, '.rela.dyn')
                 binary.relocations.append(entry)
                 count += 1
 
-        # Process .rela.plt
+        # PLT Relocations (Function Stubs)
         if hasattr(self._lief_binary, 'pltgot_relocations'):
             for rel in self._lief_binary.pltgot_relocations:
                 entry = self._convert_relocation(rel, '.rela.plt')
@@ -250,7 +283,7 @@ class ElfParser:
         logger.info(f"  Parsed {count} relocations")
 
     def _convert_relocation(self, rel, section: str) -> RelocationEntry:
-        """Convert a LIEF relocation to our RelocationEntry."""
+        """Helper: Convert LIEF relocation to Chimera RelocationEntry."""
         rel_type_val = rel.type
         try:
             rel_type = RelocationType(rel_type_val)
@@ -261,7 +294,7 @@ class ElfParser:
         sym_idx = 0
         if rel.has_symbol:
             sym_name = rel.symbol.name
-            # Symbol index would need to be looked up
+            # Symbol index lookup omitted for brevity, but available in LIEF
 
         return RelocationEntry(
             offset=rel.address,
@@ -273,14 +306,17 @@ class ElfParser:
         )
 
     def _parse_dynamic(self, binary: ChimeraBinary) -> None:
-        """Extract dynamic linking information (GOT, PLT, DT_NEEDED, etc.)."""
+        """
+        Extract dynamic linking tables and dependencies.
+        Populates the GOT/PLT structures used by the Reference Patcher.
+        """
         dyn = binary.dynamic
 
-        # DT_NEEDED libraries
+        # DT_NEEDED (Shared Libraries)
         if hasattr(self._lief_binary, 'libraries'):
             dyn.needed_libs = list(self._lief_binary.libraries)
 
-        # GOT entries
+        # Identify GOT location
         if self._lief_binary.has_section('.got') or self._lief_binary.has_section('.got.plt'):
             got_sec = (self._lief_binary.get_section('.got.plt')
                        if self._lief_binary.has_section('.got.plt')
@@ -289,30 +325,29 @@ class ElfParser:
                 dyn.got_addr = got_sec.virtual_address
                 logger.info(f"  GOT at 0x{dyn.got_addr:x}")
 
-        # PLT entries
+        # Identify PLT location
         if self._lief_binary.has_section('.plt'):
             plt_sec = self._lief_binary.get_section('.plt')
             if plt_sec:
                 dyn.plt_addr = plt_sec.virtual_address
                 logger.info(f"  PLT at 0x{dyn.plt_addr:x}")
 
-        # Extract PLT entries from relocations
+        # Reconstruct PLT entries from relocations
+        # Each .rela.plt entry corresponds to a PLT stub and a GOT slot
         for rel in binary.relocations:
             if rel.section == '.rela.plt' and rel.symbol_name:
                 plt_entry = PltEntry(
                     name=rel.symbol_name,
-                    got_offset=rel.offset,
+                    got_offset=rel.offset, # For JUMP_SLOT, offset is the GOT entry address
                 )
                 dyn.plt_entries.append(plt_entry)
 
-        # Dynamic entries for init/fini
+        # Parse Dynamic Array Tags (DT_*)
         for entry in self._lief_binary.dynamic_entries:
             tag = entry.tag
-            if hasattr(tag, 'value'):
-                tag_val = tag.value
-            else:
-                tag_val = int(tag)
+            tag_val = tag.value if hasattr(tag, 'value') else int(tag)
 
+            # Map critical dynamic tags to our IR
             if tag_val == 12:   # DT_INIT
                 dyn.init_addr = entry.value
             elif tag_val == 13: # DT_FINI
@@ -331,26 +366,28 @@ class ElfParser:
 
     def _scan_data_references(self, binary: ChimeraBinary) -> None:
         """
-        Pre-scan for data references in .rodata and .data sections.
-        Identifies strings and other data that will need encryption.
-        Full cross-referencing happens during disassembly.
+        Pre-scan for data references (strings, constants) in .rodata and .data.
+
+        This heuristic scan identifies candidates for encryption before we even
+        disassemble the code. The Disassembler will link these to instructions later.
         """
         for sec_name in ('.rodata', '.data'):
             section = binary.get_section(sec_name)
             if not section or not section.content:
                 continue
 
-            # Scan for null-terminated strings
             content = section.content
             i = 0
             while i < len(content):
-                # Look for printable ASCII sequences (minimum 4 chars)
+                # Heuristic: Look for printable ASCII sequences (min length 4)
+                # This helps identify strings that might need protection.
                 if 0x20 <= content[i] <= 0x7E:
                     start = i
                     while i < len(content) and content[i] != 0 and 0x20 <= content[i] <= 0x7E:
                         i += 1
+
                     if i < len(content) and content[i] == 0 and (i - start) >= 4:
-                        # Found a string
+                        # Found a null-terminated string
                         string_bytes = content[start:i + 1]  # Include null terminator
                         ref = DataReference(
                             target_addr=section.addr + start,

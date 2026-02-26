@@ -132,30 +132,32 @@ class CapstoneDisassembler:
             semantic_tag=ChimeraInstruction.classify(cs_insn.mnemonic),
         )
 
-        # Parse operands
-        if cs_insn.detail:
-            instr.operands = self._parse_operands(cs_insn)
+        # Parse operands (Implicitly relies on detail=True)
+        # Note: In Capstone 5.x Python, properties like operands/regs_read
+        # proxy directly to the internal detail struct.
+        instr.operands = self._parse_operands(cs_insn)
 
-            # Implicit register reads/writes
-            for reg_id in cs_insn.detail.regs_read:
-                reg = _resolve_register(reg_id, self._reg_map)
-                if reg != Register.UNKNOWN:
-                    instr.implicit_reads.add(reg)
+        # Implicit register reads/writes
+        for reg_id in cs_insn.regs_read:
+            reg = _resolve_register(reg_id, self._reg_map)
+            if reg != Register.UNKNOWN:
+                instr.implicit_reads.add(reg)
 
-            for reg_id in cs_insn.detail.regs_write:
-                reg = _resolve_register(reg_id, self._reg_map)
-                if reg != Register.UNKNOWN:
-                    instr.implicit_writes.add(reg)
+        for reg_id in cs_insn.regs_write:
+            reg = _resolve_register(reg_id, self._reg_map)
+            if reg != Register.UNKNOWN:
+                instr.implicit_writes.add(reg)
 
-            # Detect prefix
-            if hasattr(cs_insn.detail, 'prefix') and cs_insn.detail.prefix:
-                for pfx in cs_insn.detail.prefix:
-                    if pfx == x86_const.X86_PREFIX_REP:
-                        instr.prefix.append('rep')
-                    elif pfx == x86_const.X86_PREFIX_REPNE:
-                        instr.prefix.append('repne')
-                    elif pfx == x86_const.X86_PREFIX_LOCK:
-                        instr.prefix.append('lock')
+        # Detect prefix
+        # Capstone 5.x exposes prefix via the detail proxy as well
+        if hasattr(cs_insn, 'prefix') and cs_insn.prefix:
+            for pfx in cs_insn.prefix:
+                if pfx == x86_const.X86_PREFIX_REP:
+                    instr.prefix.append('rep')
+                elif pfx == x86_const.X86_PREFIX_REPNE:
+                    instr.prefix.append('repne')
+                elif pfx == x86_const.X86_PREFIX_LOCK:
+                    instr.prefix.append('lock')
 
         # Detect RIP-relative addressing
         for op in instr.operands:
@@ -170,10 +172,10 @@ class CapstoneDisassembler:
         """Parse Capstone operands into our Operand IR objects."""
         operands = []
 
-        if not hasattr(cs_insn.detail, 'operands'):
+        if not hasattr(cs_insn, 'operands'):
             return operands
 
-        for cs_op in cs_insn.detail.operands:
+        for cs_op in cs_insn.operands:
             op = self._convert_operand(cs_op, cs_insn)
             if op:
                 operands.append(op)
@@ -225,24 +227,22 @@ class CapstoneDisassembler:
 
     def is_branch(self, cs_insn) -> bool:
         """Check if instruction is a branch (jump/call/ret)."""
-        if cs_insn.detail:
-            groups = cs_insn.detail.groups
-            return any(g in (CS_GRP_JUMP, CS_GRP_CALL, CS_GRP_RET) for g in groups)
-        return False
+        # Access groups directly on the instruction
+        groups = cs_insn.groups
+        return any(g in (CS_GRP_JUMP, CS_GRP_CALL, CS_GRP_RET) for g in groups)
 
     def is_conditional_branch(self, cs_insn) -> bool:
         """Check if instruction is a conditional branch."""
-        if cs_insn.detail and CS_GRP_JUMP in cs_insn.detail.groups:
+        if CS_GRP_JUMP in cs_insn.groups:
             # JMP is unconditional; all other J* are conditional
             return cs_insn.mnemonic.lower() != 'jmp'
         return False
 
     def get_branch_target(self, cs_insn) -> Optional[int]:
         """Extract branch target address from a jump/call instruction."""
-        if cs_insn.detail:
-            for op in cs_insn.detail.operands:
-                if op.type == x86_const.X86_OP_IMM:
-                    return op.imm
+        for op in cs_insn.operands:
+            if op.type == x86_const.X86_OP_IMM:
+                return op.imm
         return None
 
     def disassemble_raw(self, code: bytes, addr: int = 0):
